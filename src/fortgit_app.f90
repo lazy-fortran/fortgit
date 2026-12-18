@@ -1,0 +1,780 @@
+module fortgit_app
+    !! The git client: five panels (files, branches, commits, stashes and the
+    !! detail of the selection) composed in every frame from the state below,
+    !! which git commands refresh asynchronously. Keys act on the panel with
+    !! the keyboard focus; long commands show their progress and never block a
+    !! frame.
+    use fortui
+    use fortgit_parse
+    implicit none
+    private
+
+    public :: app_open, app_frame, app_busy, app_close, app_repo
+
+    integer, parameter :: IX_FILES = 1, IX_BRANCHES = 2, IX_COMMITS = 3, IX_STASH = 4, IX_DETAIL = 5
+    integer, parameter :: ARG = 2048, LINE = 512, LOG_PAGE = 300
+    character(len=8), parameter :: PANEL_ID(5) = [character(8) :: 'files', 'branches', &
+        'commits', 'stash', 'detail']
+    character(len=10), parameter :: PANEL_NAME(5) = [character(10) :: 'Files', 'Branches', &
+        'Commits', 'Stash', 'Detail']
+
+    character(:), allocatable :: repo, editor
+    type(status_t) :: st
+    type(branch_t), allocatable :: branches(:)
+    type(commit_t), allocatable :: commits(:)
+    type(stash_t), allocatable :: stashes(:)
+
+    ! What the lists show: one item per entry, its tone, its toned lead.
+    type :: view_t
+        character(len=LINE), allocatable :: items(:)
+        integer, allocatable :: tones(:), lead(:), lead_tones(:)
+        !> The entry of each row: all entries, or those the filter keeps.
+        integer, allocatable :: idx(:)
+        integer :: sel = 1
+        character(:), allocatable :: filter
+    end type view_t
+    type(view_t) :: views(5)
+
+    integer :: panel = IX_FILES, log_limit = LOG_PAGE
+    type(process_t) :: p_status, p_branches, p_log, p_stash, p_detail, p_action
+    character(:), allocatable :: shown_detail, wanted_detail, detail_title
+    character(:), allocatable :: action_label, after_action
+    logical :: focus_pending = .true., started = .false.
+
+    ! Dialogs: help, commit message, a line of input, a confirmation.
+    integer, parameter :: NONE = 0, HELP = 1, COMMIT = 2, INPUT = 3, CONFIRM = 4
+    integer :: dialog = NONE
+    ! What a line of input is for: a new branch or a filter of a list.
+    integer, parameter :: FOR_BRANCH = 1, FOR_FILTER = 2
+    integer :: input_for = FOR_BRANCH, filter_panel = IX_FILES
+    logical :: dialog_opened = .false.
+    character(:), allocatable :: message, input_text, input_title, confirm_text
+    character(len=ARG), allocatable :: pending(:)
+    double precision :: next_refresh = 0d0
+
+contains
+
+    ! --- start and stop ------------------------------------------------------------
+
+    logical function app_open(dir) result(ok)
+        !! Find the repository that contains `dir`; the first frame loads it.
+        character(*), intent(in) :: dir
+        character(:), allocatable :: out
+        integer :: code, n
+        call process_run([character(ARG) :: 'git', 'rev-parse', '--show-toplevel'], out, code, &
+            cwd=dir)
+        ok = code == 0
+        if (.not. ok) return
+        n = len(out)
+        if (n > 0) then
+            if (out(n:n) == LF) n = n - 1
+        end if
+        repo = out(1:n)
+        editor = env('GIT_EDITOR', env('VISUAL', env('EDITOR', 'vi')))
+        message = ''
+        input_text = ''
+        shown_detail = ''
+        wanted_detail = ''
+        detail_title = 'Detail'
+        action_label = ''
+        after_action = ''
+        allocate(branches(0), commits(0), stashes(0))
+        allocate(st%files(0))
+        call rebuild_views()
+        started = .false.
+    end function app_open
+
+    function app_repo() result(path)
+        character(:), allocatable :: path
+        path = repo
+    end function app_repo
+
+    subroutine app_close()
+        call process_cancel(p_status)
+        call process_cancel(p_branches)
+        call process_cancel(p_log)
+        call process_cancel(p_stash)
+        call process_cancel(p_detail)
+        call process_cancel(p_action)
+    end subroutine app_close
+
+    logical function app_busy()
+        !! A git command still runs (tests wait for this).
+        app_busy = any([p_status%status, p_branches%status, p_log%status, p_stash%status, &
+            p_detail%status, p_action%status] == PROCESS_RUNNING)
+    end function app_busy
+
+    ! --- one frame -----------------------------------------------------------------
+
+    subroutine app_frame()
+        !! Compose the whole interface once; the caller brackets it with
+        !! ui_frame_begin and ui_present.
+        real :: w, h, left
+        type(ui_backend_caps_t) :: caps
+
+        if (.not. started) then
+            ! The first commands start in a frame, where the host can wake us.
+            started = .true.
+            call refresh()
+        end if
+        call collect()
+        if (ui_time() >= next_refresh .and. p_action%status /= PROCESS_RUNNING) then
+            call refresh_status()
+            next_refresh = ui_time() + 5d0
+        end if
+        if (next_refresh > 0d0) call ui_wake_after(real(max(0.1d0, next_refresh - ui_time())))
+        call focused_panel()
+        if (dialog == NONE) call keys()
+        call want_detail()
+
+        call ui_window_size(w, h)
+        caps = ui_backend_capabilities()
+        left = max(240.0, min(0.42 * w, 640.0))
+        call header()
+        call split_begin('main', first=left, gap=merge(8.0, 0.0, caps%graphical))
+        call column_begin(gap=merge(8.0, 0.0, caps%graphical))
+        call lists(h - merge(32.0, 16.0, caps%graphical))
+        call column_end()
+        call split_next()
+        call group_begin('p5', '[5] ' // detail_title)
+        if (list_box(PANEL_ID(IX_DETAIL), views(IX_DETAIL)%items, views(IX_DETAIL)%sel, &
+            tones=views(IX_DETAIL)%tones, style=UI_CODE)) continue
+        call group_end()
+        call split_end()
+        call dialogs()
+        if (focus_pending) then
+            call ui_focus(PANEL_ID(panel))
+            focus_pending = .false.
+        end if
+    end subroutine app_frame
+
+    subroutine header()
+        character(:), allocatable :: s, name
+        integer :: k
+        name = repo
+        k = index(repo, '/', back=.true.)
+        if (k > 0) name = repo(k + 1:)
+        s = name // '  ' // st%head
+        if (len(st%upstream) > 0) s = s // ' -> ' // st%upstream
+        if (st%ahead > 0) s = s // '  ' // ui_str(st%ahead) // ' to push'
+        if (st%behind > 0) s = s // '  ' // ui_str(st%behind) // ' to pull'
+        if (len(action_label) > 0) s = s // '  ' // action_label // '...'
+        call row_begin(gap=8.0)
+        call text(s, style=UI_HEADING, ellipsis=.true.)
+        call row_end()
+    end subroutine header
+
+    subroutine lists(h)
+        !! The four lists in framed groups; the stash group fills what is left.
+        real, intent(in) :: h
+        real :: part(3)
+        integer :: k
+        part = h * [0.30, 0.20, 0.36]
+        do k = IX_FILES, IX_STASH
+            if (k < IX_STASH) then
+                call group_begin('p' // ui_str(k), title(k), height=part(k))
+            else
+                call group_begin('p' // ui_str(k), title(k))
+            end if
+            if (list_box(PANEL_ID(k), views(k)%items, views(k)%sel, tones=views(k)%tones, &
+                lead=views(k)%lead, lead_tones=views(k)%lead_tones)) continue
+            call group_end()
+        end do
+        if (views(IX_COMMITS)%sel > size(commits) - 20 .and. size(commits) == log_limit .and. &
+            p_log%status /= PROCESS_RUNNING) then
+            log_limit = log_limit + LOG_PAGE
+            call refresh_log()
+        end if
+    end subroutine lists
+
+    function title(k) result(s)
+        integer, intent(in) :: k
+        character(:), allocatable :: s
+        s = '[' // ui_str(k) // '] ' // trim(PANEL_NAME(k)) // ' ' // &
+            ui_str(size(views(k)%items))
+        if (allocated(views(k)%filter)) then
+            if (len(views(k)%filter) > 0) s = s // ' /' // views(k)%filter
+        end if
+    end function title
+
+    subroutine focused_panel()
+        integer :: k
+        do k = IX_FILES, IX_DETAIL
+            if (ui_has_focus(PANEL_ID(k))) panel = k
+        end do
+    end subroutine focused_panel
+
+    ! --- keys ----------------------------------------------------------------------
+
+    subroutine keys()
+        integer :: k
+        character(:), allocatable :: path
+        if (ui_shortcut('q', label='Quit')) call ui_request_quit()
+        if (ui_shortcut('?', label='Keys')) call open_dialog(HELP)
+        do k = IX_FILES, IX_DETAIL
+            if (ui_shortcut(ui_str(k))) then
+                panel = k
+                focus_pending = .true.
+            end if
+        end do
+        if (ui_shortcut('j', repeat=.true.)) call move(1)
+        if (ui_shortcut('k', repeat=.true.)) call move(-1)
+        if (ui_shortcut('r', label='Refresh')) call refresh()
+        if (ui_shortcut('f', label='Fetch')) call action('Fetching', [cmd('git'), &
+            cmd('fetch'), cmd('--all'), cmd('--prune')])
+        if (ui_shortcut('p', label='Pull')) call action('Pulling', [cmd('git'), cmd('pull')])
+        if (ui_shortcut('P', label='Push')) call action('Pushing', [cmd('git'), cmd('push')])
+        if (ui_shortcut('c', label='Commit')) then
+            if (any([(staged(st%files(k)), k = 1, size(st%files))])) then
+                input_text = ''
+                call open_dialog(COMMIT)
+            else
+                call toast('Nothing staged to commit', tone=UI_TONE_ATTENTION)
+            end if
+        end if
+        if (ui_shortcut('C', label='Commit in editor')) call external([cmd('git'), cmd('commit')])
+        if (panel /= IX_DETAIL .and. ui_shortcut('/', label='Filter')) then
+            filter_panel = panel
+            input_for = FOR_FILTER
+            input_title = 'Filter ' // trim(PANEL_NAME(panel))
+            input_text = ''
+            if (allocated(views(panel)%filter)) input_text = views(panel)%filter
+            call open_dialog(INPUT)
+        end if
+
+        select case (panel)
+        case (IX_FILES)
+            if (size(st%files) == 0) return
+            k = pick(IX_FILES)
+            if (k == 0) return
+            path = st%files(k)%path
+            if (ui_shortcut('Space', label='Stage')) call toggle_stage(k)
+            if (ui_shortcut('a', label='Stage all')) call stage_all()
+            if (ui_shortcut('e', label='Edit')) call external([words(editor), cmd(path)])
+            if (ui_shortcut('d', label='Discard')) then
+                confirm_text = 'Discard the changes to ' // path // '?'
+                if (st%files(k)%x == '?') then
+                    pending = [cmd('git'), cmd('clean'), cmd('-f'), cmd('--'), cmd(path)]
+                else
+                    pending = [cmd('git'), cmd('checkout'), cmd('HEAD'), cmd('--'), cmd(path)]
+                end if
+                after_action = 'Discarding'
+                call open_dialog(CONFIRM)
+            end if
+            if (ui_shortcut('s', label='Stash')) call action('Stashing', [cmd('git'), &
+                cmd('stash'), cmd('push'), cmd('--include-untracked')])
+        case (IX_BRANCHES)
+            if (ui_shortcut('n', label='New branch')) then
+                input_text = ''
+                input_for = FOR_BRANCH
+                input_title = 'New branch from ' // st%head
+                call open_dialog(INPUT)
+            end if
+            if (size(branches) == 0) return
+            k = pick(IX_BRANCHES)
+            if (k == 0) return
+            if (ui_shortcut('Space', label='Check out')) call action('Checking out', &
+                [cmd('git'), cmd('checkout'), cmd(branches(k)%name)])
+            if (ui_shortcut('m', label='Merge')) then
+                confirm_text = 'Merge ' // branches(k)%name // ' into ' // st%head // '?'
+                pending = [cmd('git'), cmd('merge'), cmd(branches(k)%name)]
+                after_action = 'Merging'
+                call open_dialog(CONFIRM)
+            end if
+            if (ui_shortcut('d', label='Delete')) then
+                confirm_text = 'Delete the branch ' // branches(k)%name // '?'
+                pending = [cmd('git'), cmd('branch'), cmd('-d'), cmd(branches(k)%name)]
+                after_action = 'Deleting'
+                call open_dialog(CONFIRM)
+            end if
+        case (IX_COMMITS)
+            if (size(commits) == 0) return
+            k = pick(IX_COMMITS)
+            if (k == 0) return
+            if (ui_shortcut('y', label='Copy hash')) then
+                call ui_clipboard_set(commits(k)%hash)
+                call toast('Copied ' // commits(k)%hash)
+            end if
+            if (ui_shortcut('A', label='Amend')) then
+                confirm_text = 'Amend the last commit with what is staged?'
+                pending = [cmd('git'), cmd('commit'), cmd('--amend'), cmd('--no-edit')]
+                after_action = 'Amending'
+                call open_dialog(CONFIRM)
+            end if
+        case (IX_STASH)
+            if (size(stashes) == 0) return
+            k = pick(IX_STASH)
+            if (k == 0) return
+            if (ui_shortcut('Space', label='Pop')) call action('Popping', [cmd('git'), &
+                cmd('stash'), cmd('pop'), cmd(stashes(k)%ref)])
+            if (ui_shortcut('d', label='Drop')) then
+                confirm_text = 'Drop ' // stashes(k)%ref // '?'
+                pending = [cmd('git'), cmd('stash'), cmd('drop'), cmd(stashes(k)%ref)]
+                after_action = 'Dropping'
+                call open_dialog(CONFIRM)
+            end if
+        end select
+    end subroutine keys
+
+    subroutine move(by)
+        integer, intent(in) :: by
+        views(panel)%sel = max(1, min(size(views(panel)%items), views(panel)%sel + by))
+    end subroutine move
+
+    subroutine toggle_stage(k)
+        integer, intent(in) :: k
+        if (unstaged(st%files(k))) then
+            call action('Staging', [cmd('git'), cmd('add'), cmd('--'), cmd(st%files(k)%path)])
+        else
+            call action('Unstaging', [cmd('git'), cmd('reset'), cmd('-q'), cmd('--'), &
+                cmd(st%files(k)%path)])
+        end if
+    end subroutine toggle_stage
+
+    subroutine stage_all()
+        integer :: k
+        if (any([(unstaged(st%files(k)), k = 1, size(st%files))])) then
+            call action('Staging all', [cmd('git'), cmd('add'), cmd('-A')])
+        else
+            call action('Unstaging all', [cmd('git'), cmd('reset'), cmd('-q')])
+        end if
+    end subroutine stage_all
+
+    ! --- dialogs -------------------------------------------------------------------
+
+    subroutine open_dialog(kind)
+        integer, intent(in) :: kind
+        dialog = kind
+        dialog_opened = .true.
+    end subroutine open_dialog
+
+    subroutine close_dialog()
+        dialog = NONE
+        focus_pending = .true.
+    end subroutine close_dialog
+
+    subroutine dialogs()
+        logical :: submitted, ok
+        select case (dialog)
+        case (HELP)
+            call modal_begin('help', 'Keys', width=520.0, height=420.0)
+            call scroll_text('keys', help_text())
+            if (button('close', 'Close') .or. ui_key_pressed(KEY_ESCAPE) .or. &
+                ui_shortcut('q') .or. ui_shortcut('?')) call close_dialog()
+            call modal_end()
+        case (COMMIT)
+            call modal_begin('commit', 'Commit message', width=560.0)
+            ok = text_input('message', input_text, placeholder='Summary, a blank line, details', &
+                lines=6)
+            call row_begin(gap=8.0)
+            submitted = button('ok', 'Commit', emphasis=UI_EMPHASIS_PRIMARY, &
+                enabled=len_trim(input_text) > 0) .or. ui_shortcut('ctrl+s', label='Commit')
+            if (button('cancel', 'Cancel') .or. ui_key_pressed(KEY_ESCAPE)) call close_dialog()
+            call row_end()
+            if (dialog_opened) call ui_focus('message')
+            call modal_end()
+            if (submitted .and. len_trim(input_text) > 0) then
+                call action('Committing', [cmd('git'), cmd('commit'), cmd('-F'), cmd('-')], &
+                    input=input_text)
+                call close_dialog()
+            end if
+        case (INPUT)
+            call modal_begin('input', input_title, width=420.0)
+            ok = text_input('name', input_text, placeholder=merge('Name     ', 'Text kept', &
+                input_for == FOR_BRANCH), submitted=submitted)
+            call row_begin(gap=8.0)
+            submitted = button('ok', merge('Create', 'Filter', input_for == FOR_BRANCH), &
+                emphasis=UI_EMPHASIS_PRIMARY, enabled=len_trim(input_text) > 0 .or. &
+                input_for == FOR_FILTER) .or. submitted
+            if (button('cancel', 'Cancel') .or. ui_key_pressed(KEY_ESCAPE)) call close_dialog()
+            call row_end()
+            if (dialog_opened) call ui_focus('name')
+            call modal_end()
+            if (submitted .and. input_for == FOR_FILTER) then
+                views(filter_panel)%filter = trim(input_text)
+                views(filter_panel)%sel = 1
+                call rebuild_views()
+                call close_dialog()
+            else if (submitted .and. len_trim(input_text) > 0) then
+                call action('Creating branch', [cmd('git'), cmd('checkout'), cmd('-b'), &
+                    cmd(trim(input_text))])
+                call close_dialog()
+            end if
+        case (CONFIRM)
+            call modal_begin('confirm', 'Confirm', width=460.0)
+            call text(confirm_text)
+            call row_begin(gap=8.0)
+            ok = button('yes', 'Yes', emphasis=UI_EMPHASIS_PRIMARY) .or. ui_shortcut('y')
+            if (button('no', 'No') .or. ui_key_pressed(KEY_ESCAPE) .or. ui_shortcut('n')) &
+                call close_dialog()
+            call row_end()
+            if (dialog_opened) call ui_focus('yes')
+            call modal_end()
+            if (ok .and. dialog == CONFIRM) then
+                call action(after_action, pending)
+                call close_dialog()
+            end if
+        end select
+        if (dialog /= NONE) dialog_opened = .false.
+    end subroutine dialogs
+
+    function help_text() result(s)
+        character(:), allocatable :: s
+        s = 'Everywhere' // LF // &
+            '  1-5  panel        j/k  down/up       r  refresh' // LF // &
+            '  f    fetch        p    pull          P  push' // LF // &
+            '  c    commit       C    commit in $EDITOR' // LF // &
+            '  /    filter the list (empty: all)' // LF // &
+            '  ?    keys         q    quit' // LF // LF // &
+            'Files' // LF // &
+            '  Space  stage/unstage    a  stage/unstage all' // LF // &
+            '  e      edit in $EDITOR  d  discard    s  stash' // LF // LF // &
+            'Branches' // LF // &
+            '  Space  check out   n  new   m  merge into current   d  delete' // LF // LF // &
+            'Commits' // LF // &
+            '  y  copy hash   A  amend with what is staged' // LF // LF // &
+            'Stash' // LF // &
+            '  Space  pop   d  drop' // LF
+    end function help_text
+
+    ! --- git -----------------------------------------------------------------------
+
+    pure function cmd(s) result(a)
+        character(*), intent(in) :: s
+        character(len=ARG) :: a
+        a = s
+    end function cmd
+
+    function words(s) result(a)
+        !! The words of a command line such as "code --wait".
+        character(*), intent(in) :: s
+        character(len=ARG), allocatable :: a(:)
+        type(str_t), allocatable :: parts(:)
+        integer :: k, n
+        parts = split(trim(s), ' ')
+        allocate(a(size(parts)))
+        n = 0
+        do k = 1, size(parts)
+            if (len(parts(k)%s) == 0) cycle
+            n = n + 1
+            a(n) = parts(k)%s
+        end do
+        a = a(1:n)
+    end function words
+
+    subroutine action(label, args, input)
+        !! Run a command that changes the repository, then refresh.
+        character(*), intent(in) :: label
+        character(len=ARG), intent(in) :: args(:)
+        character(*), intent(in), optional :: input
+        if (p_action%status == PROCESS_RUNNING) then
+            call toast(action_label // ' is still running', tone=UI_TONE_ATTENTION)
+            return
+        end if
+        action_label = label
+        call process_start(p_action, args, cwd=repo, input=input)
+        if (p_action%status == PROCESS_FAILED) then
+            call toast(p_action%message, tone=UI_TONE_NEGATIVE)
+            action_label = ''
+        end if
+    end subroutine action
+
+    subroutine external(args)
+        !! A program that takes over the terminal (an editor, git commit).
+        character(len=ARG), intent(in) :: args(:)
+        integer :: code
+        call ui_run_external(args, code, cwd=repo)
+        if (code == 127) call toast('Cannot start ' // trim(args(1)), tone=UI_TONE_NEGATIVE)
+        call refresh()
+    end subroutine external
+
+    subroutine refresh()
+        call refresh_status()
+        call process_start(p_branches, [cmd('git'), cmd('for-each-ref'), &
+            cmd('--sort=-committerdate'), cmd('--format=%(HEAD)%00%(refname:short)%00' // &
+            '%(upstream:track,nobracket)%00%(committerdate:relative)'), cmd('refs/heads')], &
+            cwd=repo)
+        call refresh_log()
+        call process_start(p_stash, [cmd('git'), cmd('stash'), cmd('list'), &
+            cmd('--format=%gd%x00%s')], cwd=repo)
+        shown_detail = ''
+    end subroutine refresh
+
+    subroutine refresh_status()
+        if (p_status%status == PROCESS_RUNNING) return
+        call process_start(p_status, [cmd('git'), cmd('status'), cmd('--porcelain=v2'), &
+            cmd('--branch'), cmd('-z'), cmd('--untracked-files=all')], cwd=repo)
+    end subroutine refresh_status
+
+    subroutine refresh_log()
+        call process_start(p_log, [cmd('git'), cmd('log'), cmd('-n'), cmd(ui_str(log_limit)), &
+            cmd('--format=%h%x00%an%x00%ar%x00%s%x00%D')], cwd=repo)
+    end subroutine refresh_log
+
+    subroutine collect()
+        !! Take the results of commands that ended.
+        character(:), allocatable :: first
+        if (process_poll(p_status)) then
+            if (p_status%exit_code == 0) then
+                st = parse_status(p_status%output)
+                call rebuild_views()
+            end if
+        end if
+        if (process_poll(p_branches)) then
+            if (p_branches%exit_code == 0) branches = parse_branches(p_branches%output)
+            call rebuild_views()
+        end if
+        if (process_poll(p_log)) then
+            ! An empty repository has no log; that is not an error.
+            commits = parse_log(p_log%output)
+            call rebuild_views()
+        end if
+        if (process_poll(p_stash)) then
+            if (p_stash%exit_code == 0) stashes = parse_stashes(p_stash%output)
+            call rebuild_views()
+        end if
+        if (process_poll(p_detail)) call detail_lines(p_detail%output // p_detail%errors)
+        if (process_poll(p_action)) then
+            if (p_action%exit_code /= 0) then
+                first = first_line(p_action%errors // p_action%output)
+                call toast(action_label // ' failed: ' // first, tone=UI_TONE_NEGATIVE, &
+                    seconds=8.0)
+            else if (index(action_label, 'Push') == 1 .or. index(action_label, 'Pull') == 1 &
+                .or. index(action_label, 'Fetch') == 1 .or. index(action_label, 'Commit') == 1) then
+                call toast(action_label // ': done', tone=UI_TONE_POSITIVE)
+            end if
+            action_label = ''
+            call refresh()
+        end if
+    end subroutine collect
+
+    function first_line(s) result(l)
+        character(*), intent(in) :: s
+        character(:), allocatable :: l
+        integer :: k
+        k = index(s, LF)
+        if (k == 0) then
+            l = trim(s)
+        else
+            l = s(1:k - 1)
+        end if
+    end function first_line
+
+    subroutine want_detail()
+        !! Start the command for what the detail panel should show.
+        integer :: k
+        character(len=ARG), allocatable :: args(:)
+        character(:), allocatable :: key
+        key = ''
+        select case (panel)
+        case (IX_FILES)
+            k = pick(IX_FILES)
+            if (size(st%files) == 0) then
+                key = 'clean'
+                detail_title = 'Working tree clean: HEAD'
+                args = [cmd('git'), cmd('show'), cmd('--no-color'), cmd('--stat'), &
+                    cmd('--format=fuller'), cmd('HEAD')]
+            else if (k > 0) then
+                key = 'f' // st%files(k)%x // st%files(k)%y // st%files(k)%path
+                detail_title = st%files(k)%path
+                if (st%files(k)%x == '?') then
+                    args = [cmd('git'), cmd('diff'), cmd('--no-color'), cmd('--no-index'), &
+                        cmd('--'), cmd('/dev/null'), cmd(st%files(k)%path)]
+                else if (unstaged(st%files(k))) then
+                    args = [cmd('git'), cmd('diff'), cmd('--no-color'), cmd('--'), &
+                        cmd(st%files(k)%path)]
+                else
+                    args = [cmd('git'), cmd('diff'), cmd('--no-color'), cmd('--cached'), &
+                        cmd('--'), cmd(st%files(k)%path)]
+                end if
+            end if
+        case (IX_BRANCHES)
+            k = pick(IX_BRANCHES)
+            if (k > 0) then
+                key = 'b' // branches(k)%name
+                detail_title = 'Log of ' // branches(k)%name
+                args = [cmd('git'), cmd('log'), cmd('--graph'), cmd('--no-color'), &
+                    cmd('--format=%h %s  (%an, %ar)'), cmd('-n'), cmd('300'), &
+                    cmd(branches(k)%name)]
+            end if
+        case (IX_COMMITS)
+            k = pick(IX_COMMITS)
+            if (k > 0) then
+                key = 'c' // commits(k)%hash
+                detail_title = 'Commit ' // commits(k)%hash
+                args = [cmd('git'), cmd('show'), cmd('--no-color'), cmd('--stat'), &
+                    cmd('--patch'), cmd('--format=fuller'), cmd(commits(k)%hash)]
+            end if
+        case (IX_STASH)
+            k = pick(IX_STASH)
+            if (k > 0) then
+                key = 's' // stashes(k)%ref
+                detail_title = stashes(k)%ref
+                args = [cmd('git'), cmd('stash'), cmd('show'), cmd('--no-color'), &
+                    cmd('--patch'), cmd('--include-untracked'), cmd(stashes(k)%ref)]
+            end if
+        case (IX_DETAIL)
+            return
+        end select
+        if (key == shown_detail) return
+        shown_detail = key
+        if (len(key) == 0) then
+            detail_title = 'Detail'
+            call detail_lines('')
+            return
+        end if
+        call process_start(p_detail, args, cwd=repo)
+        views(IX_DETAIL)%sel = 1
+    end subroutine want_detail
+
+    subroutine detail_lines(text)
+        character(*), intent(in) :: text
+        type(str_t), allocatable :: lines(:)
+        integer :: k
+        lines = split(text, LF)
+        if (allocated(views(IX_DETAIL)%items)) deallocate(views(IX_DETAIL)%items, views(IX_DETAIL)%tones)
+        allocate(views(IX_DETAIL)%items(size(lines)), views(IX_DETAIL)%tones(size(lines)))
+        do k = 1, size(lines)
+            views(IX_DETAIL)%items(k) = expand_tabs(lines(k)%s)
+            views(IX_DETAIL)%tones(k) = diff_tone(lines(k)%s)
+        end do
+    end subroutine detail_lines
+
+    function expand_tabs(s) result(t)
+        character(*), intent(in) :: s
+        character(:), allocatable :: t
+        integer :: k
+        t = ''
+        do k = 1, len(s)
+            if (s(k:k) == achar(9)) then
+                t = t // repeat(' ', 4 - mod(len(t), 4))
+            else
+                t = t // s(k:k)
+            end if
+        end do
+    end function expand_tabs
+
+    subroutine rebuild_views()
+        !! The list items of the repository state.
+        integer :: k, n
+
+        n = size(st%files)
+        call sized(views(IX_FILES), n)
+        do k = 1, n
+            associate(f => st%files(k))
+                views(IX_FILES)%items(k) = f%x // f%y // ' ' // f%path
+                views(IX_FILES)%lead(k) = 2
+                if (f%conflict) then
+                    views(IX_FILES)%lead_tones(k) = UI_TONE_ATTENTION
+                else if (f%x == '?') then
+                    views(IX_FILES)%lead_tones(k) = UI_TONE_MUTED
+                    views(IX_FILES)%tones(k) = UI_TONE_MUTED
+                else if (unstaged(f)) then
+                    views(IX_FILES)%lead_tones(k) = UI_TONE_NEGATIVE
+                else
+                    views(IX_FILES)%lead_tones(k) = UI_TONE_POSITIVE
+                end if
+            end associate
+        end do
+
+        n = size(branches)
+        call sized(views(IX_BRANCHES), n)
+        do k = 1, n
+            associate(b => branches(k))
+                views(IX_BRANCHES)%items(k) = merge('* ', '  ', b%current) // b%name
+                if (len(b%track) > 0) views(IX_BRANCHES)%items(k) = &
+                    trim(views(IX_BRANCHES)%items(k)) // '  ' // b%track
+                views(IX_BRANCHES)%items(k) = trim(views(IX_BRANCHES)%items(k)) // '  ' // b%date
+                views(IX_BRANCHES)%lead(k) = 2 + len(b%name)
+                views(IX_BRANCHES)%lead_tones(k) = merge(UI_TONE_ACCENT, UI_TONE_NORMAL, b%current)
+                views(IX_BRANCHES)%tones(k) = UI_TONE_MUTED
+            end associate
+        end do
+
+        n = size(commits)
+        call sized(views(IX_COMMITS), n)
+        do k = 1, n
+            associate(c => commits(k))
+                views(IX_COMMITS)%items(k) = c%hash // ' ' // c%subject
+                views(IX_COMMITS)%lead(k) = len(c%hash)
+                ! Commits not yet pushed come first, as many as are ahead.
+                views(IX_COMMITS)%lead_tones(k) = merge(UI_TONE_ATTENTION, UI_TONE_MUTED, &
+                    k <= st%ahead)
+            end associate
+        end do
+
+        n = size(stashes)
+        call sized(views(IX_STASH), n)
+        do k = 1, n
+            views(IX_STASH)%items(k) = stashes(k)%ref // ' ' // stashes(k)%subject
+            views(IX_STASH)%lead(k) = len(stashes(k)%ref)
+            views(IX_STASH)%lead_tones(k) = UI_TONE_MUTED
+        end do
+        do k = IX_FILES, IX_STASH
+            call apply_filter(views(k))
+        end do
+        if (.not. allocated(views(IX_DETAIL)%items)) call detail_lines('')
+    end subroutine rebuild_views
+
+    subroutine apply_filter(v)
+        !! Keep the rows that contain the filter, ignoring case.
+        type(view_t), intent(inout) :: v
+        integer :: k, n
+        logical, allocatable :: keep(:)
+        n = size(v%items)
+        v%idx = [(k, k = 1, n)]
+        if (.not. allocated(v%filter)) return
+        if (len(v%filter) == 0) return
+        keep = [(index(lower(v%items(k)), lower(v%filter)) > 0, k = 1, n)]
+        v%idx = pack(v%idx, keep)
+        v%items = pack(v%items, keep)
+        v%tones = pack(v%tones, keep)
+        v%lead = pack(v%lead, keep)
+        v%lead_tones = pack(v%lead_tones, keep)
+        v%sel = max(1, min(v%sel, size(v%items)))
+    end subroutine apply_filter
+
+    integer function pick(k)
+        !! The entry of the selected row of list `k`, or 0.
+        integer, intent(in) :: k
+        pick = 0
+        if (.not. allocated(views(k)%idx)) return
+        if (size(views(k)%idx) == 0) return
+        pick = views(k)%idx(max(1, min(views(k)%sel, size(views(k)%idx))))
+    end function pick
+
+    pure function lower(s) result(t)
+        character(*), intent(in) :: s
+        character(len=len(s)) :: t
+        integer :: k
+        t = s
+        do k = 1, len(s)
+            if (s(k:k) >= 'A' .and. s(k:k) <= 'Z') t(k:k) = achar(iachar(s(k:k)) + 32)
+        end do
+    end function lower
+
+    subroutine sized(v, n)
+        type(view_t), intent(inout) :: v
+        integer, intent(in) :: n
+        if (allocated(v%items)) deallocate(v%items, v%tones, v%lead, v%lead_tones)
+        allocate(v%items(n), v%tones(n), v%lead(n), v%lead_tones(n))
+        v%tones = UI_TONE_NORMAL
+        v%lead = 0
+        v%lead_tones = UI_TONE_NORMAL
+        v%sel = max(1, min(v%sel, n))
+    end subroutine sized
+
+    function env(name, default) result(v)
+        character(*), intent(in) :: name, default
+        character(:), allocatable :: v
+        integer :: n, stat
+        call get_environment_variable(name, length=n, status=stat)
+        if (stat /= 0 .or. n == 0) then
+            v = default
+            return
+        end if
+        allocate(character(len=n) :: v)
+        call get_environment_variable(name, v)
+    end function env
+
+end module fortgit_app

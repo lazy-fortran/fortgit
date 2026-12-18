@@ -1,0 +1,157 @@
+program test_app
+    !! fortgit on a scratch repository, driven by keys through the headless
+    !! backend; git itself checks the outcome.
+    use fortui
+    use fortui_backend_headless, only: headless_backend_t
+    use fortui_testing, only: ui_inject_key, ui_inject_text, ui_inject_press, ui_node_text
+    use fortui_input, only: MOD_CTRL, KEY_NONE
+    use fortgit_app
+    implicit none
+    integer :: fails = 0, stat, code
+    character(:), allocatable :: dir, out
+
+    dir = scratch_repo()
+    call ui_init(headless_backend_t(), 1200, 800, 'fortgit test', stat=stat)
+    call check(app_open(dir), 'the scratch directory is a repository')
+    call settle()
+
+    out = ui_node_text('main/p1/files')
+    call check(index(out, ' M a.txt') > 0, 'a modified file is listed unstaged')
+    call check(index(out, '?? b.txt') > 0, 'an untracked file is listed')
+    call check(index(ui_node_text('main/p5/detail'), '+second') > 0, &
+        'the detail shows the diff of the selected file')
+
+    ! Space stages the selected file (a.txt comes first).
+    call ui_inject_key(KEY_SPACE)
+    call settle()
+    call git([character(16) :: 'diff', '--cached', '--name-only'], out)
+    call check(out == 'a.txt' // achar(10), 'Space stages the file')
+    call check(index(ui_node_text('main/p1/files'), 'M  a.txt') > 0, 'the list shows it staged')
+
+    ! c opens the commit dialog; ctrl+s commits the message typed.
+    call press('c')
+    call settle()
+    call ui_inject_text('Second line in a')
+    call settle()
+    call ui_inject_press(KEY_NONE, ichar('s'), MOD_CTRL)
+    call settle()
+    call git([character(16) :: 'log', '-1', '--format=%s'], out)
+    call check(out == 'Second line in a' // achar(10), 'the dialog commits the message')
+    call check(index(ui_node_text('main/p3/commits'), 'Second line in a') > 0, &
+        'the new commit is listed first')
+
+    ! 2 then n: a new branch from the current one.
+    call press('2')
+    call settle()
+    call press('n')
+    call settle()
+    call ui_inject_text('topic')
+    call settle()
+    call ui_inject_key(KEY_ENTER)
+    call settle()
+    call git([character(16) :: 'branch', '--show-current'], out)
+    call check(out == 'topic' // achar(10), 'n creates and checks out a branch')
+    call check(index(ui_node_text('main/p2/branches'), '* topic') > 0, 'the list marks it current')
+
+    ! 3: the commits; the detail shows the selected one.
+    call press('3')
+    call settle()
+    call check(index(ui_node_text('main/p5/detail'), 'Second line in a') > 0, &
+        'the detail shows the selected commit')
+
+    ! / filters the focused list; an empty filter shows all again.
+    call press('/')
+    call settle()
+    call ui_inject_text('second')
+    call settle()
+    call ui_inject_key(KEY_ENTER)
+    call settle()
+    out = ui_node_text('main/p3/commits')
+    call check(index(out, 'Second line in a') > 0 .and. index(out, 'first') == 0, &
+        'a filter keeps the matching commits only')
+    call check(index(ui_node_text('main/p5/detail'), 'Second line in a') > 0, &
+        'the detail follows the filtered selection')
+    call press('/')
+    call settle()
+    call ui_inject_key(KEY_END)
+    call ui_inject_key(KEY_BACKSPACE)
+    call ui_inject_key(KEY_BACKSPACE)
+    call ui_inject_key(KEY_BACKSPACE)
+    call ui_inject_key(KEY_BACKSPACE)
+    call ui_inject_key(KEY_BACKSPACE)
+    call ui_inject_key(KEY_BACKSPACE)
+    call settle()
+    call ui_inject_key(KEY_ENTER)
+    call settle()
+    call check(index(ui_node_text('main/p3/commits'), 'first') > 0, &
+        'an empty filter shows every commit again')
+
+    call app_close()
+    call ui_shutdown()
+    call execute_command_line('rm -rf ' // dir, exitstat=code)
+    if (fails > 0) error stop 'fortgit app tests failed'
+    print '(a)', 'fortgit app tests passed'
+
+contains
+
+    subroutine settle()
+        !! Frames until every git command ended, and two more for their results.
+        double precision :: t0
+        integer :: k
+        t0 = ui_time()
+        do k = 1, 2000
+            call ui_frame_begin()
+            call app_frame()
+            call ui_present()
+            if (.not. app_busy() .and. k > 3) exit
+            if (ui_time() - t0 > 20d0) exit
+        end do
+        do k = 1, 2
+            call ui_frame_begin()
+            call app_frame()
+            call ui_present()
+        end do
+    end subroutine settle
+
+    subroutine press(c)
+        character, intent(in) :: c
+        call ui_inject_text(c)
+    end subroutine press
+
+    subroutine git(args, out)
+        character(*), intent(in) :: args(:)
+        character(:), allocatable, intent(out) :: out
+        integer :: k, code
+        character(len=256) :: all(size(args) + 1)
+        all(1) = 'git'
+        do k = 1, size(args)
+            all(k + 1) = args(k)
+        end do
+        call process_run(all, out, code, cwd=dir)
+    end subroutine git
+
+    function scratch_repo() result(path)
+        character(:), allocatable :: path
+        character(len=256) :: tmp
+        integer :: code, n
+        call get_environment_variable('TMPDIR', tmp, n)
+        if (n == 0) tmp = '/tmp'
+        path = trim(tmp) // '/fortgit-test-' // ui_str(int(mod(ui_time() * 1d6, 1d9)))
+        call execute_command_line('set -e; mkdir -p ' // path // '; cd ' // path // &
+            '; git init -q -b main; git config user.name T; git config user.email t@example.org;' // &
+            ' git config core.hooksPath /dev/null; git config commit.gpgsign false;' // &
+            ' printf "first\n" > a.txt; git add a.txt; git commit -q -m first;' // &
+            ' printf "first\nsecond\n" > a.txt; printf "new\n" > b.txt', exitstat=code)
+        call check(code == 0, 'the scratch repository is set up')
+    end function scratch_repo
+
+    subroutine check(ok, what)
+        logical, intent(in) :: ok
+        character(*), intent(in) :: what
+        if (.not. ok) then
+            fails = fails + 1
+            print '(a)', 'FAIL ' // what
+        end if
+    end subroutine check
+
+end program test_app
