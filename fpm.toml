@@ -35,4 +35,4 @@ default = ["platform"]
 [dependencies]
 # fortui pins fortimg newer than its fortfont does; the pin here decides for both.
 fortimg = { git = "https://github.com/lazy-fortran/fortimg.git", rev = "dc48ce8335e36c62afc0795700e281e7837fdc67" }
-fortui = { git = "https://github.com/lazy-fortran/fortui.git", rev = "a8a8c5e49ae3f8d8c7e0f1b49e16f5690976b7f6" }
+fortui = { git = "https://github.com/lazy-fortran/fortui.git", rev = "52c9dfe2d7d96b422f230d9ef1a08d919dadba06" }
