@@ -24,6 +24,8 @@ module fortgit_parse
     type, public :: status_t
         character(:), allocatable :: head, upstream
         integer :: ahead = 0, behind = 0
+        !> An upstream git names without counts: its branch is gone.
+        logical :: gone = .false.
         type(file_t), allocatable :: files(:)
     end type status_t
 
@@ -102,12 +104,14 @@ contains
         type(str_t), allocatable :: rec(:)
         type(file_t), allocatable :: files(:)
         integer :: k, n, a, b, ios
+        logical :: counted
         character(:), allocatable :: r
 
         rec = split(text, NUL)
         allocate(files(size(rec)))
         st%head = ""
         st%upstream = ""
+        counted = .false.
         n = 0
         k = 0
         do while (k < size(rec))
@@ -118,6 +122,7 @@ contains
             case ('#')
                 if (index(r, '# branch.head ') == 1) st%head = r(15:)
                 if (index(r, '# branch.upstream ') == 1) st%upstream = r(19:)
+                if (index(r, '# branch.ab ') == 1) counted = .true.
                 if (index(r, '# branch.ab ') == 1) then
                     read(r(13:), *, iostat=ios) a, b
                     if (ios == 0) then
@@ -142,6 +147,7 @@ contains
                 call entry(files(n), '?', '?', r(3:))
             end select
         end do
+        st%gone = len(st%upstream) > 0 .and. .not. counted
         st%files = files(1:n)
     contains
         subroutine entry(f, x, y, path)

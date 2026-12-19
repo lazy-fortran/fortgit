@@ -11,12 +11,17 @@ module fortgit_app
 
     public :: app_open, app_frame, app_busy, app_close, app_repo
 
-    integer, parameter :: IX_FILES = 1, IX_BRANCHES = 2, IX_COMMITS = 3, IX_STASH = 4, IX_DETAIL = 5
+    integer, parameter :: IX_FILES = 1, IX_BRANCHES = 2, IX_COMMITS = 3, IX_STASH = 4, &
+        IX_DETAIL = 5, IX_STATUS = 6
     integer, parameter :: ARG = 2048, LINE = 512, LOG_PAGE = 300
-    character(len=8), parameter :: PANEL_ID(5) = [character(8) :: 'files', 'branches', &
-        'commits', 'stash', 'detail']
-    character(len=10), parameter :: PANEL_NAME(5) = [character(10) :: 'Files', 'Branches', &
-        'Commits', 'Stash', 'Detail']
+    character(len=8), parameter :: PANEL_ID(6) = [character(8) :: 'files', 'branches', &
+        'commits', 'stash', 'detail', 'status']
+    character(len=14), parameter :: PANEL_NAME(6) = [character(14) :: 'Files', &
+        'Local branches', 'Commits', 'Stash', 'Detail', 'Status']
+    ! The keys of the panels, as lazygit numbers them: 1 the status, 0 the main view.
+    character(len=1), parameter :: PANEL_KEY(6) = ['2', '3', '4', '5', '0', '1']
+    ! lazygit's spinner and the operations its status line shows.
+    character(len=*), parameter :: SPINNER(4) = [character(9) :: '●∙∙', '∙●∙', '∙∙●', '∙●∙']
 
     character(:), allocatable :: repo, editor
     type(status_t) :: st
@@ -33,7 +38,7 @@ module fortgit_app
         integer :: sel = 1
         character(:), allocatable :: filter
     end type view_t
-    type(view_t) :: views(5)
+    type(view_t) :: views(6)
 
     integer :: panel = IX_FILES, log_limit = LOG_PAGE
     type(process_t) :: p_status, p_branches, p_log, p_stash, p_detail, p_action
@@ -131,15 +136,21 @@ contains
         call ui_window_size(w, h)
         caps = ui_backend_capabilities()
         left = max(240.0, min(0.42 * w, 640.0))
-        call header()
+        call status_line()
         gap = merge(8.0, 0.0, caps%graphical)
         call ui_available(w, h)
         call split_begin('main', first=left, gap=gap)
         call column_begin(gap=gap)
-        call lists(h - 3.0 * gap)
+        ! [1] Status: one line, as in lazygit.
+        call group_begin('p6', title(IX_STATUS), height=merge(64.0, 48.0, caps%graphical))
+        if (list_box(PANEL_ID(IX_STATUS), views(IX_STATUS)%items, views(IX_STATUS)%sel, &
+            tones=views(IX_STATUS)%tones, lead=views(IX_STATUS)%lead, &
+            lead_tones=views(IX_STATUS)%lead_tones)) continue
+        call group_end()
+        call lists(h - merge(64.0, 48.0, caps%graphical) - 4.0 * gap)
         call column_end()
         call split_next()
-        call group_begin('p5', '[5] ' // detail_title)
+        call group_begin('p5', detail_title)
         if (list_box(PANEL_ID(IX_DETAIL), views(IX_DETAIL)%items, views(IX_DETAIL)%sel, &
             tones=views(IX_DETAIL)%tones, style=UI_CODE)) continue
         call group_end()
@@ -151,21 +162,41 @@ contains
         end if
     end subroutine app_frame
 
-    subroutine header()
-        character(:), allocatable :: s, name
-        integer :: k
+    subroutine status_line()
+        !! lazygit's status: the branch's state against its upstream (a green
+        !! ✓ in step, a yellow ↓behind↑ahead, a red "(upstream gone)", nothing
+        !! without one), or a cyan operation with the spinner while one runs;
+        !! then "repository → branch".
+        character(:), allocatable :: name, mark
+        integer :: k, tone
         name = repo
         k = index(repo, '/', back=.true.)
         if (k > 0) name = repo(k + 1:)
-        s = name // '  ' // st%head
-        if (len(st%upstream) > 0) s = s // ' -> ' // st%upstream
-        if (st%ahead > 0) s = s // '  ' // ui_str(st%ahead) // ' to push'
-        if (st%behind > 0) s = s // '  ' // ui_str(st%behind) // ' to pull'
-        if (len(action_label) > 0) s = s // '  ' // action_label // '...'
-        call row_begin(gap=8.0)
-        call text(s, style=UI_HEADING, ellipsis=.true.)
-        call row_end()
-    end subroutine header
+        mark = ''
+        tone = UI_TONE_ATTENTION
+        if (any(action_label == [character(15) :: 'Pushing', 'Pulling', 'Fast-forwarding', &
+            'Deleting', 'Fetching', 'Checking out'])) then
+            mark = action_label // ' ' // trim(SPINNER(1 + modulo(int(ui_time() * 1000d0 / 180d0), 4)))
+            tone = UI_TONE_ACCENT
+            call ui_wake_after(0.18)
+        else if (st%gone) then
+            mark = '(upstream gone)'
+            tone = UI_TONE_NEGATIVE
+        else if (len(st%upstream) > 0) then
+            if (st%behind > 0) mark = '↓' // ui_str(st%behind)
+            if (st%ahead > 0) mark = mark // '↑' // ui_str(st%ahead)
+            if (len(mark) == 0) then
+                mark = '✓'
+                tone = UI_TONE_POSITIVE
+            end if
+        end if
+        if (len(mark) > 0) mark = mark // ' '
+        call sized(views(IX_STATUS), 1)
+        views(IX_STATUS)%items(1) = mark // name // ' → ' // st%head
+        views(IX_STATUS)%lead(1) = len(mark)
+        views(IX_STATUS)%lead_tones(1) = tone
+        views(IX_STATUS)%idx = [1]
+    end subroutine status_line
 
     subroutine lists(h)
         !! The four lists in framed groups of the height `h` below the header;
@@ -194,8 +225,8 @@ contains
     function title(k) result(s)
         integer, intent(in) :: k
         character(:), allocatable :: s
-        s = '[' // ui_str(k) // '] ' // trim(PANEL_NAME(k)) // ' ' // &
-            ui_str(size(views(k)%items))
+        s = '[' // PANEL_KEY(k) // '] ' // trim(PANEL_NAME(k))
+        if (k /= IX_STATUS) s = s // ' ' // ui_str(size(views(k)%items))
         if (allocated(views(k)%filter)) then
             if (len(views(k)%filter) > 0) s = s // ' /' // views(k)%filter
         end if
@@ -203,7 +234,7 @@ contains
 
     subroutine focused_panel()
         integer :: k
-        do k = IX_FILES, IX_DETAIL
+        do k = IX_FILES, IX_STATUS
             if (ui_has_focus(PANEL_ID(k))) panel = k
         end do
     end subroutine focused_panel
@@ -215,8 +246,8 @@ contains
         character(:), allocatable :: path
         if (ui_shortcut('q', label='Quit')) call ui_request_quit()
         if (ui_shortcut('?', label='Keys')) call open_dialog(HELP)
-        do k = IX_FILES, IX_DETAIL
-            if (ui_shortcut(ui_str(k))) then
+        do k = IX_FILES, IX_STATUS
+            if (ui_shortcut(PANEL_KEY(k))) then
                 panel = k
                 focus_pending = .true.
             end if
@@ -240,7 +271,7 @@ contains
             end if
         end if
         if (ui_shortcut('C', label='Commit in editor')) call external([cmd('git'), cmd('commit')])
-        if (panel /= IX_DETAIL .and. ui_shortcut('/', label='Filter')) then
+        if (panel /= IX_DETAIL .and. panel /= IX_STATUS .and. ui_shortcut('/', label='Filter')) then
             filter_panel = panel
             input_for = FOR_FILTER
             input_title = 'Filter ' // trim(PANEL_NAME(panel))
@@ -444,7 +475,7 @@ contains
     function help_text() result(s)
         character(:), allocatable :: s
         s = 'Everywhere' // LF // &
-            '  1-5  panel        j/k  down/up       r  refresh' // LF // &
+            '  1-5  panel  0 main j/k  down/up       r  refresh' // LF // &
             '  f    fetch        p    pull          P  push' // LF // &
             '  c    commit       C    commit in $EDITOR' // LF // &
             '  /    filter the list (empty: all)' // LF // &
@@ -644,7 +675,7 @@ contains
                 args = [cmd('git'), cmd('stash'), cmd('show'), cmd('--no-color'), &
                     cmd('--patch'), cmd('--include-untracked'), cmd(stashes(k)%ref)]
             end if
-        case (IX_DETAIL)
+        case (IX_DETAIL, IX_STATUS)
             return
         end select
         if (key == shown_detail) return

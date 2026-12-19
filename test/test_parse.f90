@@ -37,6 +37,9 @@ program test_parse
     call check(st%files(3)%path == 'new.f90' .and. st%files(3)%x == 'R', 'a rename has its new path')
     call check(st%files(4)%conflict .and. st%files(4)%path == 'both.c', 'a conflict')
     call check(st%files(5)%x == '?' .and. st%files(5)%path == 'notes.txt', 'an untracked file')
+    call check(.not. st%gone, 'an upstream with counts is there')
+    st = parse_status('# branch.head topic' // NUL // '# branch.upstream origin/topic' // NUL)
+    call check(st%gone .and. st%ahead == 0, 'an upstream without counts is gone')
 
     br = parse_branches('*' // NUL // 'main' // NUL // 'ahead 2' // NUL // '2 hours ago' // LF // &
         ' ' // NUL // 'topic/x' // NUL // '' // NUL // '3 days ago' // LF)
