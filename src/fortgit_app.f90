@@ -229,7 +229,10 @@ contains
         if (ui_shortcut('p', label='Pull')) call action('Pulling', [cmd('git'), cmd('pull')])
         if (ui_shortcut('P', label='Push')) call action('Pushing', [cmd('git'), cmd('push')])
         if (ui_shortcut('c', label='Commit')) then
-            if (any([(staged(st%files(k)), k = 1, size(st%files))])) then
+            ! A git add still running, or the status after it, may stage what
+            ! the list does not show yet.
+            if (any([(staged(st%files(k)), k = 1, size(st%files))]) .or. &
+                p_action%status == PROCESS_RUNNING .or. p_status%status == PROCESS_RUNNING) then
                 input_text = ''
                 call open_dialog(COMMIT)
             else
@@ -379,7 +382,7 @@ contains
                 lines=6)
             call row_begin(gap=8.0)
             submitted = button('ok', 'Commit', emphasis=UI_EMPHASIS_PRIMARY, &
-                enabled=len_trim(input_text) > 0) .or. ui_shortcut('ctrl+s', label='Commit')
+                enabled=len_trim(input_text) > 0) .or. ui_shortcut('mod+s', label='Commit')
             if (button('cancel', 'Cancel') .or. ui_shortcut('Escape', label='Cancel')) &
                 call close_dialog()
             call row_end()
@@ -600,13 +603,16 @@ contains
                 args = [cmd('git'), cmd('show'), cmd('--no-color'), cmd('--stat'), &
                     cmd('--format=fuller'), cmd('HEAD')]
             else if (k > 0) then
-                key = 'f' // st%files(k)%x // st%files(k)%y // st%files(k)%path
+                ! Whether HEAD is known decides the command, so it is part of the key.
+                key = 'f' // st%files(k)%x // st%files(k)%y // merge('h', ' ', &
+                    size(commits) > 0) // st%files(k)%path
                 detail_title = st%files(k)%path
                 if (st%files(k)%x == '?') then
                     args = [cmd('git'), cmd('diff'), cmd('--no-color'), cmd('--no-index'), &
                         cmd('--'), cmd('/dev/null'), cmd(st%files(k)%path)]
-                else if (unstaged(st%files(k))) then
-                    args = [cmd('git'), cmd('diff'), cmd('--no-color'), cmd('--'), &
+                else if (size(commits) > 0) then
+                    ! Staged and unstaged together: the view stays while git add runs.
+                    args = [cmd('git'), cmd('diff'), cmd('--no-color'), cmd('HEAD'), cmd('--'), &
                         cmd(st%files(k)%path)]
                 else
                     args = [cmd('git'), cmd('diff'), cmd('--no-color'), cmd('--cached'), &

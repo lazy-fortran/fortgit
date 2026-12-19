@@ -33,15 +33,18 @@ program test_app
     call settle()
 
     ! Space stages the selected file (a.txt comes first).
+    ! c right after Space opens the commit dialog although git add still runs.
     call ui_inject_key(KEY_SPACE)
+    call frame()
+    call press('c')
+    call frame()
+    call check(ui_node_rect('commit/message', x, y, w, h), 'c while staging opens the dialog')
     call settle()
     call git([character(16) :: 'diff', '--cached', '--name-only'], out)
     call check(out == 'a.txt' // achar(10), 'Space stages the file')
     call check(index(ui_node_text('main/p1/files'), 'M  a.txt') > 0, 'the list shows it staged')
 
-    ! c opens the commit dialog; ctrl+s commits the message typed.
-    call press('c')
-    call settle()
+    ! mod+s (Ctrl+S here) commits the message typed.
     call ui_inject_text('Second line in a')
     call settle()
     call ui_inject_press(KEY_NONE, ichar('s'), MOD_CTRL)
@@ -161,6 +164,12 @@ contains
             call ui_present()
         end do
     end subroutine settle
+
+    subroutine frame()
+        call ui_frame_begin()
+        call app_frame()
+        call ui_present()
+    end subroutine frame
 
     subroutine press(c)
         character, intent(in) :: c
