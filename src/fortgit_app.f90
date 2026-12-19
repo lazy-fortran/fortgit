@@ -142,12 +142,12 @@ contains
         call split_begin('main', first=left, gap=gap)
         call column_begin(gap=gap)
         ! [1] Status: one line, as in lazygit.
-        call group_begin('p6', title(IX_STATUS), height=merge(64.0, 48.0, caps%graphical))
+        call group_begin('p6', title(IX_STATUS), height=merge(80.0, 48.0, caps%graphical))
         if (list_box(PANEL_ID(IX_STATUS), views(IX_STATUS)%items, views(IX_STATUS)%sel, &
             tones=views(IX_STATUS)%tones, lead=views(IX_STATUS)%lead, &
             lead_tones=views(IX_STATUS)%lead_tones)) continue
         call group_end()
-        call lists(h - merge(64.0, 48.0, caps%graphical) - 4.0 * gap)
+        call lists(h - merge(80.0, 48.0, caps%graphical) - 4.0 * gap)
         call column_end()
         call split_next()
         call group_begin('p5', detail_title)
