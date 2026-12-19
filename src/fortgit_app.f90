@@ -364,8 +364,8 @@ contains
         logical :: submitted, ok
         select case (dialog)
         case (HELP)
-            call modal_begin('help', 'Keys', width=520.0, height=420.0)
-            call scroll_text('keys', help_text())
+            call modal_begin('help', 'Keys', width=520.0, height=480.0)
+            call scroll_text('keys', help_text(), height=350.0)
             ! The key that opened the dialog in this frame does not close it.
             if (button('close', 'Close') .or. ui_shortcut('Escape', label='Cancel')) then
                 call close_dialog()
