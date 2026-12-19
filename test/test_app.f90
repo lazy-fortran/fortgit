@@ -140,6 +140,26 @@ program test_app
     call git([character(16) :: 'status', '--porcelain', '--', 'c.txt'], out)
     call check(len(out) == 0, 'd discards a new file in the index')
 
+    ! [1] Status as lazygit shows it, against a bare remote.
+    call shell('git init -q --bare ' // dir // '.git && git remote add origin ' // dir // &
+        '.git && git push -q -u origin topic')
+    call check(index(status(), '✓ ') == 1, 'in step with the upstream: a tick')
+    call shell('git commit -q --allow-empty -m ahead')
+    call check(index(status(), '↑1 ') == 1, 'one commit ahead: ↑1')
+    call shell('git push -q origin --delete topic')
+    call check(index(status(), '(upstream gone) ') == 1, 'a deleted upstream is gone')
+    call shell('git config branch.topic.remote https://example.invalid/x.git')
+    call check(index(status(), '? ') == 1, 'a remote git has no ref of: ?')
+    call shell('git config --unset branch.topic.remote && git config --unset branch.topic.merge' // &
+        ' && git checkout -q -b side && printf "s\n" > s.txt && git add s.txt && git commit -q -m s' // &
+        ' && git checkout -q topic && git merge -q --no-commit --no-ff side')
+    call check(index(status(), '(merging) ') == 1, 'a merge in progress: (merging)')
+    call check(index(status(), ' → topic') > 0, 'then repository → branch')
+    call shell('git merge --abort')
+    call shell('git checkout -q --detach')
+    call check(index(status(), '(HEAD detached at ') > 0, 'a detached HEAD as git describes it')
+    call shell('git checkout -q topic')
+
     call app_close()
     call ui_shutdown()
     call execute_command_line('rm -rf ' // dir, exitstat=code)
@@ -172,6 +192,21 @@ contains
         call app_frame()
         call ui_present()
     end subroutine frame
+
+    subroutine shell(command)
+        !! A command in the scratch repository.
+        character(*), intent(in) :: command
+        call execute_command_line('cd ' // dir // ' && ' // command, exitstat=code)
+        call check(code == 0, 'scratch: ' // command)
+    end subroutine shell
+
+    function status() result(line)
+        !! [1] Status after a refresh.
+        character(:), allocatable :: line
+        call press('r')
+        call settle()
+        line = ui_node_text('main/p6/status')
+    end function status
 
     subroutine press(c)
         character, intent(in) :: c

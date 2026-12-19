@@ -23,7 +23,7 @@ module fortgit_app
     ! lazygit's spinner and the operations its status line shows.
     character(len=*), parameter :: SPINNER(4) = [character(9) :: '●∙∙', '∙●∙', '∙∙●', '∙●∙']
 
-    character(:), allocatable :: repo, editor
+    character(:), allocatable :: repo, editor, gitdir
     type(status_t) :: st
     type(branch_t), allocatable :: branches(:)
     type(commit_t), allocatable :: commits(:)
@@ -41,8 +41,12 @@ module fortgit_app
     type(view_t) :: views(6)
 
     integer :: panel = IX_FILES, log_limit = LOG_PAGE
-    type(process_t) :: p_status, p_branches, p_log, p_stash, p_detail, p_action
+    type(process_t) :: p_status, p_branches, p_log, p_stash, p_detail, p_action, p_config
+    ! The branches' configured remotes, as `git config --get-regexp` lists them.
+    character(:), allocatable :: remotes
     character(:), allocatable :: shown_detail, wanted_detail, detail_title
+    ! The coloured runs of the status line (lazygit: branch status, tree state).
+    integer :: status_ends(2) = 0, status_tones(2) = 0
     character(:), allocatable :: action_label, after_action, action_failed
     logical :: focus_pending = .true., started = .false.
 
@@ -76,6 +80,13 @@ contains
             if (out(n:n) == LF) n = n - 1
         end if
         repo = out(1:n)
+        call process_run([character(ARG) :: 'git', 'rev-parse', '--absolute-git-dir'], out, code, &
+            cwd=repo)
+        n = len(out)
+        if (n > 0) then
+            if (out(n:n) == LF) n = n - 1
+        end if
+        gitdir = out(1:n)
         editor = env('GIT_EDITOR', env('VISUAL', env('EDITOR', 'vi')))
         message = ''
         input_text = ''
@@ -100,6 +111,7 @@ contains
         call process_cancel(p_branches)
         call process_cancel(p_log)
         call process_cancel(p_stash)
+        call process_cancel(p_config)
         call process_cancel(p_detail)
         call process_cancel(p_action)
     end subroutine app_close
@@ -107,7 +119,7 @@ contains
     logical function app_busy()
         !! A git command still runs (tests wait for this).
         app_busy = any([p_status%status, p_branches%status, p_log%status, p_stash%status, &
-            p_detail%status, p_action%status] == PROCESS_RUNNING)
+            p_detail%status, p_action%status, p_config%status] == PROCESS_RUNNING)
     end function app_busy
 
     ! --- one frame -----------------------------------------------------------------
@@ -144,8 +156,8 @@ contains
         ! [1] Status: one line, as in lazygit.
         call group_begin('p6', title(IX_STATUS), height=merge(80.0, 48.0, caps%graphical))
         if (list_box(PANEL_ID(IX_STATUS), views(IX_STATUS)%items, views(IX_STATUS)%sel, &
-            tones=views(IX_STATUS)%tones, lead=views(IX_STATUS)%lead, &
-            lead_tones=views(IX_STATUS)%lead_tones)) continue
+            run_ends=reshape(status_ends, [2, 1]), run_tones=reshape(status_tones, [2, 1]))) &
+            continue
         call group_end()
         call lists(h - merge(80.0, 48.0, caps%graphical) - 4.0 * gap)
         call column_end()
@@ -163,40 +175,183 @@ contains
     end subroutine app_frame
 
     subroutine status_line()
-        !! lazygit's status: the branch's state against its upstream (a green
-        !! ✓ in step, a yellow ↓behind↑ahead, a red "(upstream gone)", nothing
-        !! without one), or a cyan operation with the spinner while one runs;
-        !! then "repository → branch".
-        character(:), allocatable :: name, mark
-        integer :: k, tone
+        !! lazygit's status (pkg/gui/presentation/status.go): the branch's state
+        !! against its upstream, or a cyan operation with the spinner while one
+        !! runs; the working tree's state in yellow; then "repository → branch".
+        character(:), allocatable :: name, mark, state, branch
+        integer :: k, tone, me
+        logical :: tracking
         name = repo
         k = index(repo, '/', back=.true.)
         if (k > 0) name = repo(k + 1:)
+        me = 0
+        do k = 1, size(branches)
+            if (branches(k)%current) me = k
+        end do
         mark = ''
-        tone = UI_TONE_ATTENTION
+        tone = UI_TONE_NORMAL
         if (any(action_label == [character(15) :: 'Pushing', 'Pulling', 'Fast-forwarding', &
             'Deleting', 'Fetching', 'Checking out'])) then
             mark = action_label // ' ' // trim(SPINNER(1 + modulo(int(ui_time() * 1000d0 / 180d0), 4)))
-            tone = UI_TONE_ACCENT
+            tone = UI_TONE_TYPE
             call ui_wake_after(0.18)
-        else if (st%gone) then
-            mark = '(upstream gone)'
-            tone = UI_TONE_NEGATIVE
-        else if (len(st%upstream) > 0) then
-            if (st%behind > 0) mark = '↓' // ui_str(st%behind)
-            if (st%ahead > 0) mark = mark // '↑' // ui_str(st%ahead)
-            if (len(mark) == 0) then
-                mark = '✓'
-                tone = UI_TONE_POSITIVE
+        else if (st%head /= '(detached)' .and. me > 0) then
+            ! BranchStatus: only for a branch that tracks a remote (its config
+            ! names one).
+            tracking = .false.
+            if (allocated(remotes)) tracking = index(remotes, LF // 'branch.' // st%head // &
+                '.remote ') > 0
+            if (tracking) then
+                if (st%gone) then
+                    mark = '(upstream gone)'
+                    tone = UI_TONE_NEGATIVE
+                else if (len(branches(me)%upstream) == 0) then
+                    mark = '?'
+                    tone = UI_TONE_HUNK
+                else if (st%ahead == 0 .and. st%behind == 0) then
+                    mark = '✓'
+                    tone = UI_TONE_POSITIVE
+                else
+                    if (st%behind > 0) mark = '↓' // ui_str(st%behind)
+                    if (st%ahead > 0) mark = mark // '↑' // ui_str(st%ahead)
+                    tone = UI_TONE_ATTENTION
+                end if
             end if
         end if
         if (len(mark) > 0) mark = mark // ' '
+        state = tree_state()
+        if (len(state) > 0) state = '(' // state // ') '
+        branch = st%head
+        if (st%head == '(detached)') then
+            ! The branch being rebased, else git's description of the HEAD.
+            branch = being_rebased()
+            if (len(branch) == 0 .and. me > 0) branch = branches(me)%name
+            if (len(branch) == 0) branch = st%head
+        end if
         call sized(views(IX_STATUS), 1)
-        views(IX_STATUS)%items(1) = mark // name // ' → ' // st%head
-        views(IX_STATUS)%lead(1) = len(mark)
-        views(IX_STATUS)%lead_tones(1) = tone
+        views(IX_STATUS)%items(1) = mark // state // name // ' → ' // branch
         views(IX_STATUS)%idx = [1]
+        status_ends = 0
+        status_tones = UI_TONE_NORMAL
+        k = 0
+        if (len(mark) > 0) then
+            k = k + 1
+            status_ends(k) = len(mark)
+            status_tones(k) = tone
+        end if
+        if (len(state) > 0) then
+            k = k + 1
+            status_ends(k) = len(mark) + len(state)
+            status_tones(k) = UI_TONE_ATTENTION
+        end if
     end subroutine status_line
+
+    function tree_state() result(state)
+        !! lazygit's working tree state (pkg/commands/git_commands/status.go),
+        !! the one that can be continued or aborted first: reverting,
+        !! cherry-picking, merging, applying patches, rebasing; or "".
+        character(:), allocatable :: state
+        logical :: rebasing, applying
+        character(:), allocatable :: todo
+        state = ''
+        applying = there('rebase-apply/applying')
+        rebasing = there('rebase-merge') .or. (there('rebase-apply') .and. .not. applying)
+        todo = first_todo()
+        if (there('REVERT_HEAD') .or. todo == 'revert') then
+            state = 'reverting'
+        else if ((there('CHERRY_PICK_HEAD') .and. .not. pick_of_rebase()) .or. todo == 'pick') then
+            state = 'cherry-picking'
+        else if (there('MERGE_HEAD') .or. there('SQUASH_MSG')) then
+            state = 'merging'
+        else if (applying) then
+            state = 'applying patches'
+        else if (rebasing) then
+            state = 'rebasing'
+        end if
+    end function tree_state
+
+    logical function there(name)
+        !! A file or directory in the git directory.
+        character(*), intent(in) :: name
+        inquire(file=gitdir // '/' // name, exist=there)
+        if (.not. there) inquire(file=gitdir // '/' // name // '/.', exist=there)
+    end function there
+
+    function first_line_of(name) result(l)
+        !! The first line of a file in the git directory, or "".
+        character(*), intent(in) :: name
+        character(:), allocatable :: l
+        character(len=1024) :: buf
+        integer :: u, ios
+        l = ''
+        open(newunit=u, file=gitdir // '/' // name, status='old', action='read', iostat=ios)
+        if (ios /= 0) return
+        read(u, '(a)', iostat=ios) buf
+        if (ios == 0) l = trim(buf)
+        close(u)
+    end function first_line_of
+
+    function first_todo() result(cmd_word)
+        !! The command of the first todo of a cherry-pick or revert of several
+        !! commits (git's sequencer), or "".
+        character(:), allocatable :: cmd_word
+        character(len=1024) :: buf
+        integer :: u, ios, k
+        cmd_word = ''
+        open(newunit=u, file=gitdir // '/sequencer/todo', status='old', action='read', iostat=ios)
+        if (ios /= 0) return
+        do
+            read(u, '(a)', iostat=ios) buf
+            if (ios /= 0) exit
+            buf = adjustl(buf)
+            if (len_trim(buf) == 0 .or. buf(1:1) == '#') cycle
+            k = index(buf, ' ')
+            cmd_word = buf(1:max(0, k - 1))
+            if (cmd_word == 'p') cmd_word = 'pick'
+            exit
+        end do
+        close(u)
+    end function first_todo
+
+    logical function pick_of_rebase() result(belongs)
+        !! Whether CHERRY_PICK_HEAD is a pick of the rebase in progress: its
+        !! commit is rebase-merge/stopped-sha or the last todo done.
+        character(:), allocatable :: head, stopped, last
+        character(len=1024) :: buf
+        integer :: u, ios, k
+        belongs = .false.
+        head = first_line_of('CHERRY_PICK_HEAD')
+        stopped = first_line_of('rebase-merge/stopped-sha')
+        if (len(stopped) > 0 .and. index(head, stopped) == 1) then
+            belongs = .true.
+            return
+        end if
+        last = ''
+        open(newunit=u, file=gitdir // '/rebase-merge/done', status='old', action='read', &
+            iostat=ios)
+        if (ios /= 0) return
+        do
+            read(u, '(a)', iostat=ios) buf
+            if (ios /= 0) exit
+            buf = adjustl(buf)
+            if (len_trim(buf) > 0 .and. buf(1:1) /= '#') last = trim(buf)
+        end do
+        close(u)
+        k = index(last, ' ')
+        if (k == 0) return
+        last = adjustl(last(k + 1:))
+        k = index(last, ' ')
+        if (k > 0) last = last(1:k - 1)
+        belongs = len(last) > 0 .and. index(head, last) == 1
+    end function pick_of_rebase
+
+    function being_rebased() result(branch)
+        !! The branch a rebase in progress rebases, or "".
+        character(:), allocatable :: branch
+        branch = first_line_of('rebase-merge/head-name')
+        if (len(branch) == 0) branch = first_line_of('rebase-apply/head-name')
+        if (index(branch, 'refs/heads/') == 1) branch = branch(12:)
+    end function being_rebased
 
     subroutine lists(h)
         !! The four lists in framed groups of the height `h` below the header;
@@ -544,10 +699,12 @@ contains
 
     subroutine refresh()
         call refresh_status()
-        call process_start(p_branches, [cmd('git'), cmd('for-each-ref'), &
+        call process_start(p_branches, [cmd('git'), cmd('branch'), &
             cmd('--sort=-committerdate'), cmd('--format=%(HEAD)%00%(refname:short)%00' // &
-            '%(upstream:track,nobracket)%00%(committerdate:relative)'), cmd('refs/heads')], &
+            '%(upstream:track,nobracket)%00%(committerdate:relative)%00%(upstream)')], &
             cwd=repo)
+        call process_start(p_config, [cmd('git'), cmd('config'), cmd('--get-regexp'), &
+            cmd('^branch\..*\.remote$')], cwd=repo)
         call refresh_log()
         call process_start(p_stash, [cmd('git'), cmd('stash'), cmd('list'), &
             cmd('--format=%gd%x00%s')], cwd=repo)
@@ -583,6 +740,7 @@ contains
             commits = parse_log(p_log%output)
             call rebuild_views()
         end if
+        if (process_poll(p_config)) remotes = LF // p_config%output
         if (process_poll(p_stash)) then
             if (p_stash%exit_code == 0) stashes = parse_stashes(p_stash%output)
             call rebuild_views()

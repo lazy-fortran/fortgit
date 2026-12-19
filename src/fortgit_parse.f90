@@ -31,6 +31,8 @@ module fortgit_parse
 
     type, public :: branch_t
         character(:), allocatable :: name, track, date
+        !> The upstream ref; empty for a remote git has fetched no ref of.
+        character(:), allocatable :: upstream
         logical :: current = .false.
     end type branch_t
 
@@ -173,8 +175,9 @@ contains
     end function unstaged
 
     function parse_branches(text) result(list)
-        !! `git for-each-ref --format=%(HEAD)%00%(refname:short)%00
-        !! %(upstream:track,nobracket)%00%(committerdate:relative) refs/heads`.
+        !! `git branch --format=%(HEAD)%00%(refname:short)%00
+        !! %(upstream:track,nobracket)%00%(committerdate:relative)%00%(upstream)`;
+        !! a detached HEAD is "(HEAD detached at …)".
         character(*), intent(in) :: text
         type(branch_t), allocatable :: list(:)
         type(str_t), allocatable :: lines(:), f(:)
@@ -190,6 +193,8 @@ contains
             list(n)%name = f(2)%s
             list(n)%track = f(3)%s
             list(n)%date = f(4)%s
+            list(n)%upstream = ''
+            if (size(f) >= 5) list(n)%upstream = f(5)%s
         end do
         list = list(1:n)
     end function parse_branches
