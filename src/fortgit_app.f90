@@ -475,8 +475,8 @@ contains
     function help_text() result(s)
         character(:), allocatable :: s
         s = 'Everywhere' // LF // &
-            '  1-5  panel  0 main j/k  down/up       r  refresh' // LF // &
-            '  f    fetch        p    pull          P  push' // LF // &
+            '  1-5  panel        0    main view     j/k  down/up' // LF // &
+            '  r    refresh      f    fetch         p    pull       P  push' // LF // &
             '  c    commit       C    commit in $EDITOR' // LF // &
             '  /    filter the list (empty: all)' // LF // &
             '  ?    keys         q    quit' // LF // LF // &
