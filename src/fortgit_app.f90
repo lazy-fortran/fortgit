@@ -38,17 +38,18 @@ module fortgit_app
     integer :: panel = IX_FILES, log_limit = LOG_PAGE
     type(process_t) :: p_status, p_branches, p_log, p_stash, p_detail, p_action
     character(:), allocatable :: shown_detail, wanted_detail, detail_title
-    character(:), allocatable :: action_label, after_action
+    character(:), allocatable :: action_label, after_action, action_failed
     logical :: focus_pending = .true., started = .false.
 
-    ! Dialogs: help, commit message, a line of input, a confirmation.
-    integer, parameter :: NONE = 0, HELP = 1, COMMIT = 2, INPUT = 3, CONFIRM = 4
+    ! Dialogs: help, commit message, a line of input, a confirmation, what a
+    ! failed command said.
+    integer, parameter :: NONE = 0, HELP = 1, COMMIT = 2, INPUT = 3, CONFIRM = 4, FAILURE = 5
     integer :: dialog = NONE
     ! What a line of input is for: a new branch or a filter of a list.
     integer, parameter :: FOR_BRANCH = 1, FOR_FILTER = 2
     integer :: input_for = FOR_BRANCH, filter_panel = IX_FILES
     logical :: dialog_opened = .false.
-    character(:), allocatable :: message, input_text, input_title, confirm_text
+    character(:), allocatable :: message, input_text, input_title, confirm_text, failure_text
     character(len=ARG), allocatable :: pending(:)
     double precision :: next_refresh = 0d0
 
@@ -255,6 +256,9 @@ contains
                 confirm_text = 'Discard the changes to ' // path // '?'
                 if (st%files(k)%x == '?') then
                     pending = [cmd('git'), cmd('clean'), cmd('-f'), cmd('--'), cmd(path)]
+                else if (st%files(k)%x == 'A') then
+                    ! HEAD does not have it, so discarding removes it.
+                    pending = [cmd('git'), cmd('rm'), cmd('-f'), cmd('-q'), cmd('--'), cmd(path)]
                 else
                     pending = [cmd('git'), cmd('checkout'), cmd('HEAD'), cmd('--'), cmd(path)]
                 end if
@@ -359,17 +363,22 @@ contains
         case (HELP)
             call modal_begin('help', 'Keys', width=520.0, height=420.0)
             call scroll_text('keys', help_text())
-            if (button('close', 'Close') .or. ui_key_pressed(KEY_ESCAPE) .or. &
-                ui_shortcut('q') .or. ui_shortcut('?')) call close_dialog()
+            ! The key that opened the dialog in this frame does not close it.
+            if (button('close', 'Close') .or. ui_shortcut('Escape', label='Cancel')) then
+                call close_dialog()
+            else if (.not. dialog_opened .and. (ui_shortcut('q') .or. ui_shortcut('?'))) then
+                call close_dialog()
+            end if
             call modal_end()
         case (COMMIT)
-            call modal_begin('commit', 'Commit message', width=560.0)
+            call modal_begin('commit', 'Commit message', width=560.0, height=300.0)
             ok = text_input('message', input_text, placeholder='Summary, a blank line, details', &
                 lines=6)
             call row_begin(gap=8.0)
             submitted = button('ok', 'Commit', emphasis=UI_EMPHASIS_PRIMARY, &
                 enabled=len_trim(input_text) > 0) .or. ui_shortcut('ctrl+s', label='Commit')
-            if (button('cancel', 'Cancel') .or. ui_key_pressed(KEY_ESCAPE)) call close_dialog()
+            if (button('cancel', 'Cancel') .or. ui_shortcut('Escape', label='Cancel')) &
+                call close_dialog()
             call row_end()
             if (dialog_opened) call ui_focus('message')
             call modal_end()
@@ -379,14 +388,15 @@ contains
                 call close_dialog()
             end if
         case (INPUT)
-            call modal_begin('input', input_title, width=420.0)
+            call modal_begin('input', input_title, width=420.0, height=140.0)
             ok = text_input('name', input_text, placeholder=merge('Name     ', 'Text kept', &
                 input_for == FOR_BRANCH), submitted=submitted)
             call row_begin(gap=8.0)
             submitted = button('ok', merge('Create', 'Filter', input_for == FOR_BRANCH), &
                 emphasis=UI_EMPHASIS_PRIMARY, enabled=len_trim(input_text) > 0 .or. &
                 input_for == FOR_FILTER) .or. submitted
-            if (button('cancel', 'Cancel') .or. ui_key_pressed(KEY_ESCAPE)) call close_dialog()
+            if (button('cancel', 'Cancel') .or. ui_shortcut('Escape', label='Cancel')) &
+                call close_dialog()
             call row_end()
             if (dialog_opened) call ui_focus('name')
             call modal_end()
@@ -401,12 +411,12 @@ contains
                 call close_dialog()
             end if
         case (CONFIRM)
-            call modal_begin('confirm', 'Confirm', width=460.0)
+            call modal_begin('confirm', 'Confirm', width=460.0, height=150.0)
             call text(confirm_text)
             call row_begin(gap=8.0)
             ok = button('yes', 'Yes', emphasis=UI_EMPHASIS_PRIMARY) .or. ui_shortcut('y')
-            if (button('no', 'No') .or. ui_key_pressed(KEY_ESCAPE) .or. ui_shortcut('n')) &
-                call close_dialog()
+            if (button('no', 'No') .or. ui_shortcut('Escape', label='Cancel') .or. &
+                ui_shortcut('n')) call close_dialog()
             call row_end()
             if (dialog_opened) call ui_focus('yes')
             call modal_end()
@@ -414,6 +424,13 @@ contains
                 call action(after_action, pending)
                 call close_dialog()
             end if
+        case (FAILURE)
+            call modal_begin('failure', action_failed, width=640.0, height=360.0)
+            call scroll_text('output', failure_text, height=220.0)
+            if (button('close', 'Close', emphasis=UI_EMPHASIS_PRIMARY) .or. &
+                ui_shortcut('Escape', label='Close') .or. ui_shortcut('Enter')) call close_dialog()
+            if (dialog_opened) call ui_focus('close')
+            call modal_end()
         end select
         if (dialog /= NONE) dialog_opened = .false.
     end subroutine dialogs
@@ -430,7 +447,7 @@ contains
             '  Space  stage/unstage    a  stage/unstage all' // LF // &
             '  e      edit in $EDITOR  d  discard    s  stash' // LF // LF // &
             'Branches' // LF // &
-            '  Space  check out   n  new   m  merge into current   d  delete' // LF // LF // &
+            '  Space  check out   n  new   m  merge here   d  delete' // LF // LF // &
             'Commits' // LF // &
             '  y  copy hash   A  amend with what is staged' // LF // LF // &
             'Stash' // LF // &
@@ -535,7 +552,12 @@ contains
         end if
         if (process_poll(p_detail)) call detail_lines(p_detail%output // p_detail%errors)
         if (process_poll(p_action)) then
-            if (p_action%exit_code /= 0) then
+            if (p_action%exit_code /= 0 .and. dialog == NONE) then
+                ! All of it: the first line of git's complaint is rarely the reason.
+                action_failed = action_label // ' failed'
+                failure_text = trim(p_action%errors // p_action%output)
+                call open_dialog(FAILURE)
+            else if (p_action%exit_code /= 0) then
                 first = first_line(p_action%errors // p_action%output)
                 call toast(action_label // ' failed: ' // first, tone=UI_TONE_NEGATIVE, &
                     seconds=8.0)
