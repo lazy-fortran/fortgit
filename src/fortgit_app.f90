@@ -110,7 +110,7 @@ contains
     subroutine app_frame()
         !! Compose the whole interface once; the caller brackets it with
         !! ui_frame_begin and ui_present.
-        real :: w, h, left
+        real :: w, h, left, gap
         type(ui_backend_caps_t) :: caps
 
         if (.not. started) then
@@ -132,9 +132,11 @@ contains
         caps = ui_backend_capabilities()
         left = max(240.0, min(0.42 * w, 640.0))
         call header()
-        call split_begin('main', first=left, gap=merge(8.0, 0.0, caps%graphical))
-        call column_begin(gap=merge(8.0, 0.0, caps%graphical))
-        call lists(h - merge(32.0, 16.0, caps%graphical))
+        gap = merge(8.0, 0.0, caps%graphical)
+        call ui_available(w, h)
+        call split_begin('main', first=left, gap=gap)
+        call column_begin(gap=gap)
+        call lists(h - 3.0 * gap)
         call column_end()
         call split_next()
         call group_begin('p5', '[5] ' // detail_title)
@@ -166,11 +168,12 @@ contains
     end subroutine header
 
     subroutine lists(h)
-        !! The four lists in framed groups; the stash group fills what is left.
+        !! The four lists in framed groups of the height `h` below the header;
+        !! the stash group fills what is left.
         real, intent(in) :: h
         real :: part(3)
         integer :: k
-        part = h * [0.30, 0.20, 0.36]
+        part = h * [0.28, 0.24, 0.30]
         do k = IX_FILES, IX_STASH
             if (k < IX_STASH) then
                 call group_begin('p' // ui_str(k), title(k), height=part(k))
