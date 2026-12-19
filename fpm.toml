@@ -33,6 +33,8 @@ platform.windows.preprocess.cpp.macros = ["_WIN32"]
 default = ["platform"]
 
 [dependencies]
-# fortui pins fortimg newer than its fortfont does; the pin here decides for both.
-fortimg = { git = "https://github.com/lazy-fortran/fortimg.git", rev = "dc48ce8335e36c62afc0795700e281e7837fdc67" }
-fortui = { git = "https://github.com/lazy-fortran/fortui.git", rev = "52c9dfe2d7d96b422f230d9ef1a08d919dadba06" }
+# fortui pins fortimg and fortzip newer than its fortfont and fortimg do; the
+# pins here decide for all.
+fortzip = { git = "https://github.com/lazy-fortran/fortzip.git", rev = "e1d8effa5f4eb5acdd9d69e78cf1f3a03f392548" }
+fortimg = { git = "https://github.com/lazy-fortran/fortimg.git", rev = "1051e4db01d67e20da66a5a037c84ab2b36b3396" }
+fortui = { git = "https://github.com/lazy-fortran/fortui.git", rev = "659fd26a156703a271b893b5cf35b637abe8abeb" }

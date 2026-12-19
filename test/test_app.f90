@@ -3,11 +3,13 @@ program test_app
     !! backend; git itself checks the outcome.
     use fortui
     use fortui_backend_headless, only: headless_backend_t
-    use fortui_testing, only: ui_inject_key, ui_inject_text, ui_inject_press, ui_node_text
+    use fortui_testing, only: ui_inject_key, ui_inject_text, ui_inject_press, ui_node_text, &
+        ui_node_rect
     use fortui_input, only: MOD_CTRL, KEY_NONE
     use fortgit_app
     implicit none
     integer :: fails = 0, stat, code
+    real :: x, y, w, h
     character(:), allocatable :: dir, out
 
     dir = scratch_repo()
@@ -20,6 +22,15 @@ program test_app
     call check(index(out, '?? b.txt') > 0, 'an untracked file is listed')
     call check(index(ui_node_text('main/p5/detail'), '+second') > 0, &
         'the detail shows the diff of the selected file')
+
+    ! The keys dialog lies inside the window although the panels fill it.
+    call press('?')
+    call settle()
+    call check(ui_node_rect('help/close', x, y, w, h), 'the keys dialog opens')
+    call check(x > 0.0 .and. y > 0.0 .and. x + w < 1200.0 .and. y + h < 800.0, &
+        'the keys dialog lies inside the window')
+    call ui_inject_key(KEY_ESCAPE)
+    call settle()
 
     ! Space stages the selected file (a.txt comes first).
     call ui_inject_key(KEY_SPACE)
@@ -53,6 +64,26 @@ program test_app
     call check(out == 'topic' // achar(10), 'n creates and checks out a branch')
     call check(index(ui_node_text('main/p2/branches'), '* topic') > 0, 'the list marks it current')
 
+    ! One Escape closes a dialog although its field has the focus.
+    call press('n')
+    call settle()
+    call ui_inject_text('other')
+    call settle()
+    call ui_inject_key(KEY_ESCAPE)
+    call settle()
+    call check(.not. ui_node_rect('input/name', x, y, w, h), 'Escape closes the dialog at once')
+    call git([character(16) :: 'branch', '--list', 'other'], out)
+    call check(len(out) == 0, 'and creates no branch')
+
+    ! A failed command shows all git said, not a line of it.
+    call press('P')
+    call settle()
+    call check(index(ui_node_text('failure/output'), 'push destination') > 0, &
+        'a failed push shows its reason')
+    call ui_inject_key(KEY_ESCAPE)
+    call settle()
+    call check(.not. ui_node_rect('failure/output', x, y, w, h), 'Escape closes the report')
+
     ! 3: the commits; the detail shows the selected one.
     call press('3')
     call settle()
@@ -85,6 +116,24 @@ program test_app
     call settle()
     call check(index(ui_node_text('main/p3/commits'), 'first') > 0, &
         'an empty filter shows every commit again')
+
+    ! d discards a file only the index has: it goes.
+    call execute_command_line('cd ' // dir // ' && printf "x\n" > c.txt && git add c.txt')
+    call press('1')
+    call press('r')
+    call settle()
+    call press('/')
+    call settle()
+    call ui_inject_text('c.txt')
+    call settle()
+    call ui_inject_key(KEY_ENTER)
+    call settle()
+    call press('d')
+    call settle()
+    call press('y')
+    call settle()
+    call git([character(16) :: 'status', '--porcelain', '--', 'c.txt'], out)
+    call check(len(out) == 0, 'd discards a new file in the index')
 
     call app_close()
     call ui_shutdown()

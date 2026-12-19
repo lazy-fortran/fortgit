@@ -30,7 +30,9 @@ commit with its changes. Number keys, Tab or a click choose a panel, and
 | r, q | refresh, quit |
 
 The editor and `git commit` without a message take over the terminal and hand
-it back when they end. The desktop window follows the FortUI theme
+it back when they end. A command that fails shows everything git said. Git runs
+without a terminal, so a fetch or push that needs a password fails instead of
+asking: an ssh agent or a credential helper provides it. The desktop window follows the FortUI theme
 (`FORTUI_THEME=classic` or `fluent`).
 
 ## Build and test
