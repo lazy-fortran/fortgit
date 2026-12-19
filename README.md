@@ -11,8 +11,9 @@ fortgit --tui        # always in this terminal
 fortgit --gui        # always in a window
 ```
 
-Five panels show the working tree, the branches, the commits, the stashes and
-the detail of the selection: the diff of a file, the log of a branch, or a
+The panels are lazygit's: [1] the status (`✓ repo → branch`), [2] the working
+tree, [3] the local branches, [4] the commits, [5] the stashes, and the main view
+(0) with the selection's detail: the diff of a file, the log of a branch, or a
 commit with its changes. Number keys, Tab or a click choose a panel, and
 `j`/`k` or the arrow keys move the selection. `?` lists the keys.
 

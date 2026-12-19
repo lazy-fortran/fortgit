@@ -17,6 +17,8 @@ program test_app
     call check(app_open(dir), 'the scratch directory is a repository')
     call settle()
 
+    call check(index(ui_node_text('main/p6/status'), ' → main') > 0, &
+        '[1] Status shows repository → branch, as lazygit does')
     out = ui_node_text('main/p1/files')
     call check(index(out, ' M a.txt') > 0, 'a modified file is listed unstaged')
     call check(index(out, '?? b.txt') > 0, 'an untracked file is listed')
@@ -54,8 +56,8 @@ program test_app
     call check(index(ui_node_text('main/p3/commits'), 'Second line in a') > 0, &
         'the new commit is listed first')
 
-    ! 2 then n: a new branch from the current one.
-    call press('2')
+    ! 3 then n: a new branch from the current one.
+    call press('3')
     call settle()
     call press('n')
     call settle()
@@ -87,8 +89,8 @@ program test_app
     call settle()
     call check(.not. ui_node_rect('failure/output', x, y, w, h), 'Escape closes the report')
 
-    ! 3: the commits; the detail shows the selected one.
-    call press('3')
+    ! 4: the commits; the detail shows the selected one.
+    call press('4')
     call settle()
     call check(index(ui_node_text('main/p5/detail'), 'Second line in a') > 0, &
         'the detail shows the selected commit')
@@ -122,7 +124,7 @@ program test_app
 
     ! d discards a file only the index has: it goes.
     call execute_command_line('cd ' // dir // ' && printf "x\n" > c.txt && git add c.txt')
-    call press('1')
+    call press('2')
     call press('r')
     call settle()
     call press('/')
