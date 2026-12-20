@@ -4,6 +4,10 @@ A git client written in Fortran on [FortUI](https://github.com/lazy-fortran/fort
 The same program runs in a terminal, also over ssh, and in a window on the
 desktop. Git runs in the background, so no command blocks the screen.
 
+fortgit follows [lazygit](https://github.com/jesseduffield/lazygit) by Jesse
+Duffield and its contributors: its panels, keys and way of working are
+lazygit's, reimplemented in Fortran. Thanks to them for lazygit.
+
 ```sh
 fortgit              # the repository of the current directory
 fortgit path/to/repo
@@ -45,3 +49,6 @@ fpm install     # fortgit under ~/.local/bin
 ```
 
 The tests run git in a temporary directory and need nothing else.
+
+fortgit is an independent project, not affiliated with or endorsed by the
+lazygit project.
