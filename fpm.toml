@@ -37,7 +37,7 @@ default = ["platform"]
 # pins here decide for all.
 fortzip = { git = "https://github.com/lazy-fortran/fortzip.git", rev = "cf269336896bcb33afbd03cdedda32fda4756c34" }
 fortimg = { git = "https://github.com/lazy-fortran/fortimg.git", rev = "68af295c1a034f5fd9705b3ceb99ad7da15fd56a" }
-fortui = { git = "https://github.com/lazy-fortran/fortui.git", rev = "cead856071b1139fa2fe2b304b287a21cb9a75db" }
+fortui = { git = "https://github.com/lazy-fortran/fortui.git", rev = "3e260e3a9f910c2b41ecea4830cc681619fdfcc0" }
 
 [extra.fo]
 raise-pins = true
