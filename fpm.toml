@@ -35,6 +35,6 @@ default = ["platform"]
 [dependencies]
 # fortui pins fortimg and fortzip newer than its fortfont and fortimg do; the
 # pins here decide for all.
-fortzip = { git = "https://github.com/lazy-fortran/fortzip.git", rev = "afb5e2454cfc8810fcd5f9437928fb54b84c4e69" }
-fortimg = { git = "https://github.com/lazy-fortran/fortimg.git", rev = "b6d697a20e033216be796a9ea34123d9373b8776" }
-fortui = { git = "https://github.com/lazy-fortran/fortui.git", rev = "d7411209071bd6470c11babfa96afc3151579372" }
+fortzip = { git = "https://github.com/lazy-fortran/fortzip.git", rev = "9a034dcb63d7cfc92f742e1e13594738fb6039b0" }
+fortimg = { git = "https://github.com/lazy-fortran/fortimg.git", rev = "11ca885340333fd34c8e35038fc9f7dc235f45ab" }
+fortui = { git = "https://github.com/lazy-fortran/fortui.git", rev = "6f51aea81f169fc5b4fa57de1d669f846c2a0193" }
